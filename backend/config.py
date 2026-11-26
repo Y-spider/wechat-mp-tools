@@ -450,6 +450,7 @@ def init_admin_auth(app):
             or path.startswith("/api/articles/rss")
             or path.startswith("/api/articles/avatars/")
             or path.startswith("/api/articles/serve-file/")
+            or path.startswith("/open/")  # 开放数据接口（只读，无鉴权）
         ):
             return None
 

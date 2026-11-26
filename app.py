@@ -47,6 +47,7 @@ configure_runtime()
 
 from backend.config import ensure_dirs, init_admin_auth
 from backend.auth import auth_bp
+from backend.open_api import open_bp
 from backend.accounts import accounts_bp
 from backend.articles import articles_bp
 from backend.proxy import proxy_bp
@@ -82,6 +83,7 @@ app.register_blueprint(accounts_bp)
 app.register_blueprint(articles_bp)
 app.register_blueprint(proxy_bp)
 app.register_blueprint(account_pool_bp)
+app.register_blueprint(open_bp)
 app.register_blueprint(douyin_bp)
 app.register_blueprint(douyin_login_bp)
 app.register_blueprint(douyin_auth_bp)
@@ -182,7 +184,9 @@ def main():
     parser = argparse.ArgumentParser(description="微信公众号文章下载管理工具")
     parser.add_argument("--port", type=int, default=5200, help="服务端口 (默认 5200)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="监听地址")
-    parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    parser.add_argument("--open-browser", action="store_true", help="启动后自动打开浏览器（默认不打开，地址见控制台输出）")
+    # 兼容旧命令行参数；现在默认就不打开浏览器，传了也没有额外效果
+    parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器（默认行为）")
     parser.add_argument("--debug", action="store_true", help="调试模式")
     args = parser.parse_args()
 
@@ -195,7 +199,7 @@ def main():
     print("=" * 56)
     print()
 
-    if not args.no_browser:
+    if args.open_browser:
         threading.Thread(target=open_browser, args=(args.port,), daemon=True).start()
 
     try:

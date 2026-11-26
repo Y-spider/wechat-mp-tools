@@ -40,7 +40,7 @@
 | 模块 | 责任 | 关键接口与调用关系 |
 |---|---|---|
 | `main.py` | 桌面应用启动器 | `ensure_virtualenv()`、`find_free_port()`、`wait_for_server()`、`on_closing()`；导入 `app.py` 的 `app`，在 daemon thread 中 `app.run()`，再启动 pywebview |
-| `app.py` | Flask 应用、静态 SPA、浏览器模式入口 | 注册 17 个蓝图；`/` 与 `/<path:path>` 返回 `frontend/index.html` 或静态文件；`main()` 解析 `--host/--port/--no-browser/--debug` 并 `app.run(threaded=True)` |
+| `app.py` | Flask 应用、静态 SPA、浏览器模式入口 | 注册 17 个蓝图；`/` 与 `/<path:path>` 返回 `frontend/index.html` 或静态文件；`main()` 解析 `--host/--port/--open-browser/--no-browser/--debug` 并 `app.run(threaded=True)`；默认不自动打开浏览器，加 `--open-browser` 才打开 |
 | `backend/runtime.py` | 源码与 PyInstaller 运行时差异适配 | `resource_dir()`、`app_dir()`、`log_file()`、`configure_runtime()`、`launch_chromium()`、`launch_persistent_context()`、`write_startup_error()`；修正 CA、Playwright 浏览器路径、ffmpeg 搜索路径 |
 | `backend/config.py` | 设置、存储路径和代理调度 | `DEFAULT_SETTINGS`、`ensure_dirs()`、`get_settings()/save_settings()`、`get_proxy_url()`、`report_proxy_status()`；所有主要 JSON 状态文件路径在此集中声明 |
 
@@ -126,7 +126,7 @@
 | 后台机制 | 启动位置 | 线程/进程模型 | 结束行为 |
 |---|---|---|---|
 | Flask 桌面服务 | `main.py::start_flask()` | daemon thread，threaded server | 窗口关闭 `os._exit(0)` |
-| 浏览器自动打开 | `app.py::open_browser()` | daemon thread 延迟 1 秒 | 一次性 |
+| 浏览器自动打开 | `app.py::open_browser()` | 仅在加 `--open-browser` 时启动 daemon thread，延迟 1 秒 | 一次性 |
 | 微信读书保活 | `backend/account_pool.py` 导入全局单例 | daemon thread，15 秒后每 15 分钟 | 进程内守护，不独立持久化 |
 | RSS 调度 | `app.py` 导入时 `rss_scheduler.start()` | daemon loop 每 30 秒 + 最多 50 worker 线程 | `stop()` 设置 Event 并 shutdown executor |
 | 文章下载 | `backend/articles.py` | 每个任务一个 daemon thread，状态字典加锁 | completed/failed/cancelled |
