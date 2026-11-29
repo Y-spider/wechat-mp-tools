@@ -1,4 +1,5 @@
 import sys
+import types
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -247,6 +248,78 @@ class OpenApiArticlesTests(unittest.TestCase):
         self.assertEqual((shaped["publish_time"], shaped["is_original"]), (1700000000.0, True))
         self.assertEqual((shaped["author"], shaped["account"]), (self.NICKNAME, self.NICKNAME))
         self.assertEqual(shaped["review_id"], "rid")
+
+
+@unittest.skipUnless(HAS_FLASK, "需要安装 flask")
+class OpenApiXhsImagesTests(unittest.TestCase):
+    class FakeLoginRequired(Exception):
+        pass
+
+    def setUp(self):
+        self.app = flask.Flask(__name__)
+        self.app.register_blueprint(open_api.open_bp)
+        self.client = self.app.test_client()
+
+    def fake_xhs_module(self, client):
+        module = types.ModuleType("backend.xiaohongshu")
+        module.XhsClient = lambda: client
+        module.XhsLoginRequired = self.FakeLoginRequired
+        return module
+
+    def test_returns_note_metadata_and_unique_image_urls(self):
+        parser = mock.Mock()
+        parser.extract_links.return_value = ["https://www.xiaohongshu.com/explore/note123"]
+        parser.get_note_detail.return_value = {
+            "note_id": "note123",
+            "note_url": "https://www.xiaohongshu.com/explore/note123",
+            "title": "测试笔记",
+            "desc": "图片说明",
+            "type": "图文",
+            "author": {"user_id": "u1", "nickname": "作者", "avatar": "a.jpg"},
+            "cover": "cover.jpg",
+            "images": [" image-1.jpg ", "image-2.jpg", "image-1.jpg", "", None],
+        }
+
+        with mock.patch.dict(sys.modules, {"backend.xiaohongshu": self.fake_xhs_module(parser)}):
+            response = self.client.post("/open/v1/xhs/note/images", json={
+                "url": "分享文本 https://www.xiaohongshu.com/explore/note123",
+            })
+
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["note_id"], "note123")
+        self.assertEqual(body["image_count"], 2)
+        self.assertEqual(body["images"], ["image-1.jpg", "image-2.jpg"])
+        self.assertEqual(body["author"]["nickname"], "作者")
+        parser.get_note_detail.assert_called_once_with(
+            "https://www.xiaohongshu.com/explore/note123",
+        )
+
+    def test_rejects_missing_or_invalid_link(self):
+        parser = mock.Mock()
+        parser.extract_links.return_value = []
+
+        with mock.patch.dict(sys.modules, {"backend.xiaohongshu": self.fake_xhs_module(parser)}):
+            missing = self.client.post("/open/v1/xhs/note/images", json={})
+            invalid = self.client.post("/open/v1/xhs/note/images", json={"url": "没有链接"})
+
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertFalse(invalid.get_json()["success"])
+
+    def test_reports_xhs_login_requirement(self):
+        parser = mock.Mock()
+        parser.extract_links.return_value = ["https://www.xiaohongshu.com/explore/note123"]
+        parser.get_note_detail.side_effect = self.FakeLoginRequired("需要登录小红书")
+
+        with mock.patch.dict(sys.modules, {"backend.xiaohongshu": self.fake_xhs_module(parser)}):
+            response = self.client.post("/open/v1/xhs/note/images", json={
+                "url": "https://www.xiaohongshu.com/explore/note123",
+            })
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.get_json()["code"], "login_required")
 
 
 if __name__ == "__main__":

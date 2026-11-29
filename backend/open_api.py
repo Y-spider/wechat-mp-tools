@@ -242,3 +242,95 @@ def list_articles():
         "has_more": has_more,
         "articles": articles,
     })
+
+
+# ── 小红书笔记图片 ────────────────────────────────────────
+
+def _unique_urls(values) -> list:
+    """清理并按原顺序去重 URL，忽略空值和非字符串值。"""
+    result = []
+    seen = set()
+    for value in values if isinstance(values, list) else []:
+        url = value.strip() if isinstance(value, str) else ""
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(url)
+    return result
+
+
+def shape_xhs_note_images(detail: dict, source_url: str) -> dict:
+    """将现有小红书解析结果裁剪为公开接口需要的只读图片数据。"""
+    detail = detail if isinstance(detail, dict) else {}
+    images = _unique_urls(detail.get("images"))
+    author = detail.get("author") if isinstance(detail.get("author"), dict) else {}
+
+    return {
+        "success": True,
+        "source_url": source_url,
+        "note_id": _text(detail.get("note_id")),
+        "note_url": _text(detail.get("note_url")) or source_url,
+        "title": _text(detail.get("title")),
+        "description": _text(detail.get("desc")),
+        "type": _text(detail.get("type")),
+        "author": {
+            "user_id": _text(author.get("user_id")),
+            "nickname": _text(author.get("nickname")),
+            "avatar": _text(author.get("avatar")),
+        },
+        "cover_url": _text(detail.get("cover")),
+        "image_count": len(images),
+        "images": images,
+    }
+
+
+@open_bp.route("/xhs/note/images", methods=["POST"])
+def parse_xhs_note_images():
+    """解析小红书笔记并返回图片 URL，不下载文件，也不创建下载任务。
+
+    JSON 请求：{"url": "小红书笔记链接或包含链接的分享文本"}
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "请求体必须是 JSON 对象"}), 400
+
+    raw_input = payload.get("url")
+    raw_input = raw_input.strip() if isinstance(raw_input, str) else ""
+    if not raw_input:
+        return jsonify({"success": False, "error": "缺少小红书笔记链接"}), 400
+    if len(raw_input) > 4096:
+        return jsonify({"success": False, "error": "链接或分享文本长度不能超过 4096 个字符"}), 400
+
+    try:
+        # 延迟导入保证公众号精简版仍可加载 open_api；该接口只在全功能版提供实际能力。
+        from backend.xiaohongshu import XhsClient, XhsLoginRequired
+    except ImportError:
+        return jsonify({
+            "success": False,
+            "error": "当前部署未启用小红书模块，请启动全功能版 app.py",
+        }), 501
+
+    client = XhsClient()
+    try:
+        links = client.extract_links(raw_input)
+        if not links:
+            return jsonify({
+                "success": False,
+                "error": "未能从输入中提取有效的小红书笔记链接",
+            }), 400
+
+        source_url = links[0]
+        detail = client.get_note_detail(source_url)
+        return jsonify(shape_xhs_note_images(detail, source_url))
+    except XhsLoginRequired as exc:
+        return jsonify({
+            "success": False,
+            "code": "login_required",
+            "error": str(exc),
+        }), 401
+    except Exception as exc:
+        return jsonify({
+            "success": False,
+            "code": "xhs_parse_failed",
+            "error": f"小红书笔记解析失败：{exc}",
+        }), 502
