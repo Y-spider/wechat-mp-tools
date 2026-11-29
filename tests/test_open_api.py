@@ -1,0 +1,253 @@
+import sys
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    import flask  # noqa: F401
+
+    from backend import open_api
+    from backend.open_api import (
+        ACCOUNT_FIELDS, ARTICLE_FIELDS, day_bounds, select_page_articles, shape_accounts,
+        shape_listed_article,
+    )
+
+    HAS_FLASK = True
+except ImportError:
+    HAS_FLASK = False
+
+
+@unittest.skipUnless(HAS_FLASK, "需要安装 flask")
+class OpenApiAccountsTests(unittest.TestCase):
+    def test_keeps_only_agreed_fields_and_strips_strings(self):
+        accounts = shape_accounts([{
+            "fakeid": " MzA3ODk3NzE4OQ== ",
+            "bookId": "MP_WXS_3078977189",
+            "nickname": " 表情研究所 ",
+            "alias": "MzA3ODk3NzE4OQ==",
+            "round_head_img": "https://example.com/a.png",
+            "signature": "简介",
+            "service_type": 1,
+            "added_time": 1700000000.0,
+            "internal_flag": "不应外泄",
+        }])
+
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(sorted(accounts[0]), sorted(ACCOUNT_FIELDS))
+        self.assertEqual(accounts[0]["fakeid"], "MzA3ODk3NzE4OQ==")
+        self.assertEqual(accounts[0]["nickname"], "表情研究所")
+
+    def test_drops_records_without_id_and_dedupes_by_fakeid(self):
+        accounts = shape_accounts([
+            {"nickname": "没有标识"},
+            "not a dict",
+            {"fakeid": "A==", "nickname": "第一个"},
+            {"fakeid": "A==", "nickname": "重复"},
+            {"fakeid": "B==", "nickname": "第二个"},
+        ])
+
+        self.assertEqual([a["fakeid"] for a in accounts], ["A==", "B=="])
+        self.assertEqual(accounts[0]["nickname"], "第一个")
+
+    def test_handles_missing_fields_and_non_string_values(self):
+        accounts = shape_accounts([{"fakeid": "A=="}])
+
+        self.assertEqual(accounts[0]["nickname"], None)
+        self.assertEqual(accounts[0]["service_type"], None)
+
+
+@unittest.skipUnless(HAS_FLASK, "需要安装 flask")
+class OpenApiArticlesTests(unittest.TestCase):
+    """文章列表接口返回的是实时抓取结果，这里用替身抓取函数，不访问微信。"""
+
+    NICKNAME = "表情研究所"
+    FAKEID = "MzA3ODk3NzE4OQ=="
+    DAY = date(2023, 11, 15)
+
+    def item(self, suffix, published=None, **overrides):
+        item = {
+            "title": f"文章 {suffix}", "link": f"https://mp.weixin.qq.com/s/{suffix}",
+            "cover": "c.png", "digest": "摘要", "author": "作者",
+            "update_time": datetime.combine(self.DAY, datetime.min.time()).timestamp() + 3600,
+            "is_original": True, "item_show_type": 0, "id": "rid",
+        }
+        if published is not None:
+            item["update_time"] = published
+        item.update(overrides)
+        return item
+
+    def call(self, page, can_continue=0, fetch_error=None, throttled=False, verify=False, args=None):
+        class FakeRequest:
+            pass
+
+        request = FakeRequest()
+        request.args = {"fakeid": self.FAKEID, **(args or {})}
+        accounts = [{"fakeid": self.FAKEID, "nickname": self.NICKNAME}]
+
+        def fake_fetch(fakeid, offset, limit, account_name):
+            self.fetch_calls.append((fakeid, offset, limit, account_name))
+            if fetch_error:
+                raise fetch_error
+            return page, 0, can_continue
+
+        self.fetch_calls = []
+        with mock.patch.object(open_api, "request", request), \
+                mock.patch.object(open_api, "ACCOUNTS_FILE", self._accounts_file(accounts)), \
+                mock.patch.object(open_api, "fetch_article_page", fake_fetch), \
+                mock.patch.object(open_api, "read_rate_limit", lambda: (throttled, 30)), \
+                mock.patch.object(open_api, "waterwall_active", lambda: verify):
+            response = open_api.list_articles()
+        # 视图在成功时不带状态码（默认 200），出错时返回 (正文, 状态码)
+        return response if isinstance(response, tuple) else (response, 200)
+
+    def _accounts_file(self, accounts):
+        import json
+        import tempfile
+
+        handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
+        json.dump(accounts, handle, ensure_ascii=False)
+        handle.close()
+        self.addCleanup(lambda: Path(handle.name).unlink(missing_ok=True))
+        return Path(handle.name)
+
+    def test_returns_listed_articles_with_agreed_fields(self):
+        page = [self.item("a"), self.item("b", author="")]
+
+        body, status = self.call(page, can_continue=1)
+
+        self.assertEqual(status, 200)
+        self.assertTrue(body["has_more"])
+        self.assertEqual([a["link"] for a in body["articles"]], [
+            "https://mp.weixin.qq.com/s/a", "https://mp.weixin.qq.com/s/b",
+        ])
+        self.assertEqual(sorted(body["articles"][0]), sorted(ARTICLE_FIELDS))
+        self.assertNotIn("path", body["articles"][0])
+        self.assertEqual(body["articles"][0]["publish_time"], self.item("a")["update_time"])
+        self.assertIs(body["articles"][0]["is_original"], True)
+        # 没有作者时用公众号名称
+        self.assertEqual(body["articles"][1]["author"], self.NICKNAME)
+
+    def test_pages_with_the_fixed_page_size_and_ignores_limit(self):
+        body, status = self.call([self.item("a")], args={"offset": 40, "limit": 5})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fetch_calls, [(self.FAKEID, 40, open_api.PAGE_SIZE, self.NICKNAME)])
+        self.assertEqual((body["offset"], body["page_size"]), (40, open_api.PAGE_SIZE))
+        self.assertNotIn("limit", body)
+        self.assertFalse(body["has_more"])
+
+    def test_filters_by_publish_date_and_skips_unknown_dates(self):
+        old = datetime.combine(self.DAY - timedelta(days=40), datetime.min.time()).timestamp()
+        new = datetime.combine(self.DAY + timedelta(days=40), datetime.min.time()).timestamp()
+        page = [
+            self.item("in"), self.item("old", old), self.item("new", new),
+            self.item("unknown", 0), self.item("nolink", link=""), self.item("notitle", title=""),
+            "not a dict",
+        ]
+
+        articles, all_before_start = select_page_articles(
+            page, self.NICKNAME, *day_bounds(date(2023, 11, 1), date(2023, 11, 30)),
+        )
+
+        self.assertEqual([a["link"] for a in articles], ["https://mp.weixin.qq.com/s/in"])
+        self.assertFalse(all_before_start)
+
+    def test_keeps_everything_without_a_date_range(self):
+        articles, all_before_start = select_page_articles(
+            [self.item("unknown", 0), self.item("a")], self.NICKNAME,
+        )
+
+        self.assertEqual(len(articles), 2)
+        self.assertEqual(articles[0]["publish_time"], 0.0)
+        self.assertFalse(all_before_start)
+
+    def test_reports_when_the_whole_page_is_older_than_the_start_date(self):
+        old = datetime.combine(self.DAY - timedelta(days=40), datetime.min.time()).timestamp()
+        older = datetime.combine(self.DAY - timedelta(days=80), datetime.min.time()).timestamp()
+
+        articles, all_before_start = select_page_articles(
+            [self.item("old", old), self.item("older", older)], self.NICKNAME, *day_bounds(self.DAY),
+        )
+
+        self.assertEqual((articles, all_before_start), ([], True))
+
+    def test_stops_paging_when_the_page_is_older_than_the_start_date(self):
+        old = datetime.combine(self.DAY - timedelta(days=40), datetime.min.time()).timestamp()
+        start = (self.DAY - timedelta(days=1)).isoformat()
+
+        body, status = self.call([self.item("old", old)], can_continue=1, args={
+            "published_from": start, "published_to": start,
+        })
+
+        self.assertEqual(status, 200)
+        self.assertFalse(body["has_more"])
+
+    def test_day_bounds_cover_both_whole_days(self):
+        start_ts, end_ts = day_bounds(date(2023, 11, 1), date(2023, 11, 30))
+
+        self.assertEqual(datetime.fromtimestamp(start_ts), datetime(2023, 11, 1, 0, 0, 0))
+        self.assertGreater(datetime.fromtimestamp(end_ts), datetime(2023, 11, 30, 23, 59, 59))
+        self.assertEqual(day_bounds(None, None), (0.0, 0.0))
+
+    def test_reports_throttling_instead_of_returning_an_empty_list(self):
+        body, status = self.call([], throttled=True)
+
+        self.assertEqual(status, 503)
+        self.assertIn("频控", body["error"])
+        self.assertIn("30", body["error"])
+
+    def test_reports_human_verification(self):
+        body, status = self.call([], verify=True)
+
+        self.assertEqual(status, 503)
+        self.assertTrue(body["need_verify"])
+
+    def test_an_empty_page_is_a_normal_empty_result_when_not_throttled(self):
+        body, status = self.call([], can_continue=1)
+
+        self.assertEqual(status, 200)
+        self.assertEqual((body["articles"], body["has_more"]), ([], False))
+
+    def test_missing_login_is_reported_as_an_error(self):
+        body, status = self.call([], fetch_error=RuntimeError("账号池中无可用微信读书账号"))
+
+        self.assertEqual(status, 502)
+        self.assertIn("账号池中无可用微信读书账号", body["error"])
+
+    def test_expired_login_is_reported_as_unauthorized(self):
+        body, status = self.call([], fetch_error=PermissionError())
+
+        self.assertEqual(status, 401)
+        self.assertIn("重新登录", body["error"])
+
+    def test_rejects_bad_requests(self):
+        for label, args, expected in [
+            ("no fakeid", {"fakeid": ""}, 400),
+            ("unknown account", {"fakeid": "ZZZ"}, 404),
+            ("bad date", {"published_from": "2023/01/01"}, 400),
+            ("reversed range", {"published_from": "2023-11-02", "published_to": "2023-11-01"}, 400),
+        ]:
+            with self.subTest(label):
+                body, status = self.call([self.item("a")], args=args)
+                self.assertEqual(status, expected)
+                self.assertTrue(body["error"])
+        self.assertEqual(self.fetch_calls, [])
+
+    def test_shape_strips_strings_and_defaults(self):
+        shaped = shape_listed_article({
+            "title": " 标题 ", "link": " https://mp.weixin.qq.com/s/a ",
+            "update_time": "1700000000", "is_original": "0", "id": " rid ",
+        }, self.NICKNAME)
+
+        self.assertEqual((shaped["title"], shaped["link"]), ("标题", "https://mp.weixin.qq.com/s/a"))
+        self.assertEqual((shaped["publish_time"], shaped["is_original"]), (1700000000.0, True))
+        self.assertEqual((shaped["author"], shaped["account"]), (self.NICKNAME, self.NICKNAME))
+        self.assertEqual(shaped["review_id"], "rid")
+
+
+if __name__ == "__main__":
+    unittest.main()
