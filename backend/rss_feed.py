@@ -442,7 +442,10 @@ def _resolve_base_url(request, settings: dict) -> str:
         return explicit.rstrip("/") + "/"
     proto = request.headers.get("X-Forwarded-Proto") or request.scheme or "http"
     host = request.headers.get("X-Forwarded-Host") or request.host
-    return "%s://%s/" % (proto.split(",")[0].strip(), host)
+    prefix = str(request.headers.get("X-Forwarded-Prefix") or "").strip()
+    if prefix:
+        prefix = "/" + prefix.strip("/")
+    return "%s://%s%s/" % (proto.split(",")[0].strip(), host, prefix)
 
 
 def _check_token(request, settings: dict):

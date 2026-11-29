@@ -249,7 +249,7 @@ const AccountsPage = {
         baseOrigin = baseOrigin || window.location.origin;
         const token = (settings.rss_token || '').trim();
         const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : '';
-        const rssUrl = `${baseOrigin}/api/articles/rss/${encodeURIComponent(nickname)}${tokenQuery}`;
+        const rssUrl = `${baseOrigin}${window.appUrl(`/api/articles/rss/${encodeURIComponent(nickname)}`)}${tokenQuery}`;
 
         let isSubscribed = sub ? sub.enabled : false;
         let interval = sub ? sub.interval_minutes : 60;

@@ -3,7 +3,7 @@
  * 统一处理请求、错误和 loading 状态
  */
 const API = {
-    baseUrl: '',
+    baseUrl: window.APP_BASE_PATH || '',
 
     async request(url, options = {}) {
         const { method = 'GET', body = null, showError = true } = options;

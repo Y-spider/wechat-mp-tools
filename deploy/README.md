@@ -263,7 +263,7 @@ RSS 路径单独用 `RSS_TOKEN` 鉴权，阅读器地址填 `https://你的域�
 - `gzip_types application/xml`：RSS 是纯文本，压缩率很高
 - Basic Auth 只保护 UI，RSS 路径 `auth_basic off`
 
-配好反代后建议在 `.env` 里显式写 `RSS_BASE_URL=https://你的域名/`。
+配好反代后建议在 `.env` 里显式写完整外部前缀，例如 `RSS_BASE_URL=https://www.qbstore.cn/wechat-mp-tools`。
 
 ## 十一、备份与升级
 
