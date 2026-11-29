@@ -17,7 +17,9 @@ xhshow>=0.2.0
 pyyaml>=6.0
 httpx
 pymysql>=1.1.0
-mitmproxy>=12.0
-# mitmproxy<=12.2.3 把 typing-extensions 锁在 <=4.14;固定该版本避免与 pydantic 的依赖解析冲突
+# mitmproxy 12.x 要求 Python >=3.12；服务器当前 Python 3.11 使用最后一个兼容版本。
+mitmproxy==11.0.2; python_version < "3.12"
+mitmproxy>=12.0,<13.0; python_version >= "3.12"
+# mitmproxy<=12.2.3 把 typing-extensions 锁在 <=4.14；固定该版本避免与 pydantic 的依赖解析冲突。
 typing-extensions==4.14.0
 
