@@ -8,15 +8,19 @@
   - 公众号账号：accounts.json（与「公众号管理」页面读同一个文件）
   - 公众号文章：实时调用工具现有的文章列表抓取函数（与「文章列表」页面、按时间范围下载
     使用同一个函数），返回该公众号的文章列表，与是否已下载无关；不触发下载
+  - 小红书笔记：调用 XhsClient 现有的链接提取与详情解析，只返回图片 URL，不下载
+  - 抖音作品：按图文顺序返回静态图和对应的实况视频 URL，不下载文件
 
 公众号标识（fakeid）是 Base64，可能含 = + / 等字符，所以一律用查询参数传递，不放进路径。
 """
 
+import re
 from datetime import date, datetime, time
 
 from flask import Blueprint, jsonify, request
 
 from backend.config import ACCOUNTS_FILE, load_json
+from backend.douyin_media import select_image_url
 
 open_bp = Blueprint("open", __name__, url_prefix="/open/v1")
 
@@ -333,4 +337,195 @@ def parse_xhs_note_images():
             "success": False,
             "code": "xhs_parse_failed",
             "error": f"小红书笔记解析失败：{exc}",
+        }), 502
+
+
+# ── 抖音作品图片 ──────────────────────────────────────────
+
+# 抖音详情里的图片有多档尺寸，url_list 通常按「小 → 大」排列，取最后一档最清晰。
+def _first_text(value) -> str:
+    """从可能为 str / dict / list 的字段里取第一个非空字符串。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("src", "url", "uri"):
+            text = _first_text(value.get(key))
+            if text:
+                return text
+        for key in ("url_list", "urlList"):
+            text = _first_text(value.get(key))
+            if text:
+                return text
+    if isinstance(value, list):
+        for item in value:
+            text = _first_text(item)
+            if text:
+                return text
+    return ""
+
+
+def _douyin_topics(detail: dict, description: str) -> list[str]:
+    topics = []
+    for fields, names in (
+        (("text_extra", "textExtra"), ("hashtag_name", "hashtagName")),
+        (("cha_list", "chaList"), ("cha_name", "chaName")),
+    ):
+        for field in fields:
+            entries = detail.get(field)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name = next((_text(entry.get(key)) for key in names if _text(entry.get(key))), "")
+                name = name.strip("#＃").strip()
+                if name and not name.startswith("$"):
+                    topics.append(name)
+    if not topics:
+        topics = re.findall(r"(?<![\w/#＃])[#＃]([^\W_][\w-]*)", description)
+    return list(dict.fromkeys(topics))
+
+
+def shape_douyin_aweme_images(detail: dict, source_url: str, resolved_url: str = "") -> dict:
+    """将抖音作品详情裁剪为公开接口需要的只读图片数据。
+
+    只处理图文作品：抖音视频作品没有图片集合，封面单独给出但不算图片。
+    字段命名与小红书接口保持一致（source_url / item_id / title / description /
+    author / cover_url / image_count / images），上游可以用同一套解析逻辑。
+    """
+    detail = detail if isinstance(detail, dict) else {}
+
+    # 与 DouyinClient.parse_media_info 一致：兼容 API(snake_case) 与网页 SSR(camelCase) 两种字段
+    images = detail.get("images") or detail.get("imagesList") or detail.get("imgList")
+    if not images:
+        image_post_info = detail.get("image_post_info") or detail.get("imagePostInfo")
+        if isinstance(image_post_info, dict):
+            images = image_post_info.get("images") or image_post_info.get("imagesList")
+    images = images if isinstance(images, list) else []
+
+    media = []
+    for position, image in enumerate(images, 1):
+        if not isinstance(image, dict):
+            continue
+        image_url = select_image_url(image)
+        video = image.get("video")
+        video_url = ""
+        if isinstance(video, dict):
+            play_addr = video.get("play_addr") or video.get("playAddr")
+            if isinstance(play_addr, dict):
+                play_addr = play_addr.get("url_list") or play_addr.get("urlList") or play_addr
+            video_url = _first_text(play_addr)
+            if not video_url.startswith(("https://", "http://")):
+                video_url = ""
+        media.append({"position": position, "image_url": image_url or None, "video_url": video_url or None})
+
+    image_urls = _unique_urls([item["image_url"] for item in media if item["image_url"]])
+
+    author = detail.get("author") or detail.get("authorInfo") or {}
+    author = author if isinstance(author, dict) else {}
+    avatar = _first_text(author.get("avatar_thumb") or author.get("avatarThumb")
+                         or author.get("avatar_medium") or author.get("avatarMedium")
+                         or author.get("avatar_larger") or author.get("avatarLarger"))
+
+    cover = ""
+    video = detail.get("video") or {}
+    if isinstance(video, dict):
+        for key in ("origin_cover", "originCover", "cover", "dynamic_cover", "dynamicCover"):
+            cover = _first_text(video.get(key))
+            if cover:
+                break
+        if not cover:
+            cover = _first_text(video.get("coverUrlList") or video.get("cover_url_list"))
+    if not cover and image_urls:
+        cover = image_urls[0]
+    if not cover:
+        cover = _first_text(detail.get("cover"))
+
+    aweme_id = _text(detail.get("aweme_id") or detail.get("awemeId"))
+    def first_title(*fields):
+        for field in fields:
+            value = _text(detail.get(field))
+            if value and not re.fullmatch(r"\$[0-9a-fA-F]+", value):
+                return value
+        return ""
+
+    title = first_title("item_title", "itemTitle")
+    desc = first_title("desc")
+    preview = first_title("preview_title", "previewTitle")
+    first_line = desc.splitlines()[0].strip() if desc else ""
+    title_prefix = title.rstrip(".…").rstrip()
+    if title_prefix and title != title_prefix and first_line.startswith(title_prefix):
+        title = first_line
+    title = title or first_line or preview
+    is_image = bool(images)
+
+    return {
+        "success": True,
+        "source_url": source_url,
+        "resolved_url": resolved_url or source_url,
+        "item_id": aweme_id,
+        "item_url": resolved_url or source_url,
+        "title": title,
+        "description": desc or title,
+        "topics": _douyin_topics(detail, desc or title),
+        "type": "image" if is_image else "video",
+        "author": {
+            "user_id": _text(author.get("sec_uid") or author.get("secUid")
+                             or author.get("uid") or author.get("short_id") or author.get("shortId")),
+            "nickname": _text(author.get("nickname")),
+            "avatar": avatar,
+        },
+        "cover_url": cover,
+        "image_count": len(image_urls),
+        "images": image_urls,
+        "media": media,
+    }
+
+
+@open_bp.route("/douyin/aweme/images", methods=["POST"])
+def parse_douyin_aweme_images():
+    """解析抖音作品（图文/视频）并返回图片 URL，不下载文件，也不创建下载任务。
+
+    JSON 请求：{"url": "抖音作品链接或包含链接的分享文本"}
+
+    图文作品的 media 按原位置返回 image_url 和 video_url，继续提供旧版 images 字段。
+    普通视频作品只给出封面，图片集合为空（image_count = 0）。
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "请求体必须是 JSON 对象"}), 400
+
+    raw_input = payload.get("url")
+    raw_input = raw_input.strip() if isinstance(raw_input, str) else ""
+    if not raw_input:
+        return jsonify({"success": False, "error": "缺少抖音作品链接"}), 400
+    if len(raw_input) > 4096:
+        return jsonify({"success": False, "error": "链接或分享文本长度不能超过 4096 个字符"}), 400
+
+    try:
+        # 延迟导入保证公众号精简版仍可加载 open_api；该接口只在全功能版提供实际能力。
+        from backend.douyin import DouyinClient
+    except ImportError:
+        return jsonify({
+            "success": False,
+            "error": "当前部署未启用抖音模块，请启动全功能版 app.py",
+        }), 501
+
+    try:
+        client = DouyinClient()
+        resolved_url = client.resolve_share_url(raw_input)
+        aweme_id = DouyinClient.extract_aweme_id(resolved_url)
+        if not aweme_id:
+            return jsonify({
+                "success": False,
+                "error": "未能从输入中提取有效的抖音作品链接（支持 video / note / slides 及 v.douyin.com 短链）",
+            }), 400
+
+        detail = client.get_video_detail(aweme_id, share_url=resolved_url)
+        return jsonify(shape_douyin_aweme_images(detail, raw_input, resolved_url))
+    except Exception as exc:
+        return jsonify({
+            "success": False,
+            "code": "douyin_parse_failed",
+            "error": f"抖音作品解析失败：{exc}",
         }), 502

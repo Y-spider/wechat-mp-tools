@@ -23,6 +23,73 @@ except ImportError:
 
 
 @unittest.skipUnless(HAS_FLASK, "需要安装 flask")
+class OpenApiDouyinTests(unittest.TestCase):
+    def test_preserves_photo_order_and_pairs_each_live_video(self):
+        cover = "https://example.com/photo.jpg"
+        result = open_api.shape_douyin_aweme_images({
+            "imagePostInfo": {"images": [
+                {"urlList": [cover], "video": {"playAddr": [{"src": "https://example.com/one.mp4"}]}},
+                {"url_list": [cover]},
+                {"video": {"play_addr": {"uri": "video-id", "url_list": ["https://example.com/three.mp4"]}}},
+                {},
+            ]},
+        }, "https://v.douyin.com/sample/")
+
+        self.assertEqual(result["images"], [cover])
+        self.assertEqual(result["media"], [
+            {"position": 1, "image_url": cover, "video_url": "https://example.com/one.mp4"},
+            {"position": 2, "image_url": cover, "video_url": None},
+            {"position": 3, "image_url": None, "video_url": "https://example.com/three.mp4"},
+            {"position": 4, "image_url": None, "video_url": None},
+        ])
+
+    def test_selects_static_image_with_the_same_priority_as_the_douyin_downloader(self):
+        original = "https://example.com/original.jpg"
+        download = "https://example.com/download.jpg"
+        display = "https://example.com/display.jpg"
+        watermark = "https://example.com/watermark.jpg"
+        detail = {"images": [
+            {"urlList": ["https://example.com/smaller.jpg", original, ""], "downloadUrlList": [download]},
+            {"url_list": [""], "downloadUrlList": [download]},
+            {"displayImage": {"urlList": [display]}, "ownerWatermarkImage": {"urlList": [watermark]}},
+            {"owner_watermark_image": {"url_list": [watermark]}},
+        ]}
+
+        result = open_api.shape_douyin_aweme_images(detail, "https://v.douyin.com/sample/")
+
+        self.assertEqual(result["images"], [original, download, display, watermark])
+
+    def test_uses_full_description_and_ignores_unresolved_references(self):
+        result = open_api.shape_douyin_aweme_images({
+            "itemTitle": "漫画大透视…", "desc": "漫画大透视提示词分享 🐱\n后续正文",
+        }, "https://v.douyin.com/sample/")
+        self.assertEqual(result["title"], "漫画大透视提示词分享 🐱")
+        self.assertEqual(result["description"], "漫画大透视提示词分享 🐱\n后续正文")
+        result = open_api.shape_douyin_aweme_images({
+            "desc": "$a", "previewTitle": "备用标题",
+        }, "https://v.douyin.com/sample/")
+        self.assertEqual(result["title"], "备用标题")
+
+    def test_prefers_douyin_topics_over_plain_text_hashtags(self):
+        detail = {"desc": "内容 #仅正文出现", "textExtra": [
+            {"type": 0, "hashtagName": ""}, {"hashtagName": "漫画"}, {"hashtag_name": "漫画"},
+        ], "chaList": [{"chaName": "提示词"}]}
+        result = open_api.shape_douyin_aweme_images(detail, "https://v.douyin.com/sample/")
+        self.assertEqual(result["topics"], ["漫画", "提示词"])
+        result = open_api.shape_douyin_aweme_images({"desc": "内容 #漫画 ＃提示词 #漫画"}, "x")
+        self.assertEqual(result["topics"], ["漫画", "提示词"])
+
+    def test_regular_video_keeps_cover_without_video_in_media(self):
+        cover = "https://example.com/cover.jpg"
+        result = open_api.shape_douyin_aweme_images({
+            "video": {"cover": {"url_list": [cover]}, "playAddr": ["https://example.com/video.mp4"]},
+        }, "https://v.douyin.com/sample/")
+
+        self.assertEqual(result["type"], "video")
+        self.assertEqual(result["cover_url"], cover)
+        self.assertEqual(result["media"], [])
+
+@unittest.skipUnless(HAS_FLASK, "需要安装 flask")
 class OpenApiAccountsTests(unittest.TestCase):
     def test_keeps_only_agreed_fields_and_strips_strings(self):
         accounts = shape_accounts([{

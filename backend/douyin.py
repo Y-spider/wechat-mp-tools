@@ -27,6 +27,7 @@ from backend.config import (
     DATA_DIR, get_settings, get_proxy_config, get_proxy_url,
     get_proxies_dict, report_proxy_status, load_json, save_json
 )
+from backend.douyin_media import select_image_url
 from backend.douyin_sign import sign_detail, sign_params, sign_secsdk_url
 
 douyin_bp = Blueprint("douyin", __name__, url_prefix="/api/douyin")
@@ -967,17 +968,49 @@ class DouyinClient:
     # ── 单条作品详情 API ──────────────────────────────────
 
     @staticmethod
+    def _resolve_rsc_title_fields(detail: dict, chunks: list[str]) -> dict:
+        fields = ("desc", "item_title", "itemTitle", "preview_title", "previewTitle")
+        refs = {key: detail[key][1:].lower() for key in fields
+                if isinstance(detail.get(key), str) and re.fullmatch(r"\$[0-9a-fA-F]+", detail[key])}
+        if not refs:
+            return detail
+
+        stream = "".join(chunks).encode("utf-8")
+        texts = {}
+        consumed = 0
+        for match in re.finditer(rb'(?m)^([0-9a-fA-F]+):(?:T([0-9a-fA-F]+),|")', stream):
+            if match.start() < consumed:
+                continue
+            ref = match[1].decode("ascii").lower()
+            try:
+                if match[2] is not None:
+                    consumed = match.end() + int(match[2], 16)
+                    if consumed <= len(stream) and ref in refs.values():
+                        texts[ref] = stream[match.end():consumed].decode("utf-8")
+                elif ref in refs.values():
+                    end = stream.find(b"\n", match.end())
+                    texts[ref] = json.loads(stream[match.end() - 1:end if end != -1 else len(stream)])
+            except (ValueError, UnicodeError):
+                continue
+        return {**detail, **{key: texts.get(ref, "") for key, ref in refs.items()}}
+
+    @staticmethod
     def extract_aweme_from_html(html: str, aweme_id: str = "") -> dict:
         """从抖音网页 HTML (SSR/RSC) 中提取单条作品详情字典"""
         if not html:
             return {}
 
         # 1. 优先尝试从 self.__pace_f.push (Next.js React Server Components) 提取
-        for m in re.finditer(r"self\.__pace_f\.push\(\[1,\s*\"(.*?)\"\s*\]\)", html, re.DOTALL):
-            chunk = m.group(1)
+        chunks = []
+        for match in re.finditer(r'self\.__pace_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\s*\]\)', html):
+            try:
+                chunks.append(json.loads(match[1]))
+            except ValueError:
+                continue
+        for chunk in chunks:
             if "detail" in chunk and ("awemeId" in chunk or "aweme_id" in chunk or (aweme_id and aweme_id in chunk)):
                 try:
-                    unescaped = json.loads("\"" + chunk + "\"")
+                    unescaped = chunk
                     colon = unescaped.find(":")
                     candidate_str = unescaped[colon + 1:] if colon != -1 else unescaped
                     first_bracket = -1
@@ -1019,7 +1052,7 @@ class DouyinClient:
 
                             target_detail = find_aweme(obj)
                             if target_detail and (target_detail.get("awemeId") or target_detail.get("aweme_id")):
-                                return target_detail
+                                return DouyinClient._resolve_rsc_title_fields(target_detail, chunks)
                 except Exception:
                     pass
 
@@ -1868,19 +1901,9 @@ class DouyinClient:
             urls = []
             live_photo_urls = []
             for img in images:
-                url_list = img.get("url_list") or img.get("urlList") or img.get("download_url_list") or img.get("downloadUrlList") or []
-                if not url_list and "display_image" in img:
-                    display_image = img.get("display_image")
-                    if isinstance(display_image, dict):
-                        url_list = display_image.get("url_list") or display_image.get("urlList") or []
-                if not url_list and "owner_watermark_image" in img:
-                    watermark_image = img.get("owner_watermark_image")
-                    if isinstance(watermark_image, dict):
-                        url_list = watermark_image.get("url_list") or watermark_image.get("urlList") or []
-
-                if url_list:
-                    # 取最后一个（通常是最高清）
-                    urls.append(url_list[-1] if len(url_list) > 1 else url_list[0])
+                image_url = select_image_url(img)
+                if image_url:
+                    urls.append(image_url)
 
                 # 实况照片 (Live Photo) 视频流检测
                 live_vid = ""
